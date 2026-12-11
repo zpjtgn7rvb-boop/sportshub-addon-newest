@@ -18,11 +18,35 @@ function resolution(value) {
 function advertisedQuality(stream) {
   const label = [stream.resolution, stream.name, stream.title, stream.description].filter(Boolean).join(' ');
   const bitrate = label.match(/\b(\d+(?:\.\d+)?)\s*(mbps|kbps)\b/i);
+  const fps = Number(label.match(/\b(120|60|50|30|25)\s*fps\b/i)?.[1]) || 0;
   return {
     height: Number(stream.height) || resolution(stream.resolution) || resolution(label),
     bitrate: Number(stream.bitrate) || (bitrate ? Number(bitrate[1]) * (bitrate[2].toLowerCase() === 'mbps' ? 1e6 : 1e3) : 0),
+    fps,
     bitrateType: 'reported'
   };
+}
+
+function lagScore(stream, text = '') {
+  const meta = [stream?.name, stream?.title, stream?.description, stream?.url].filter(Boolean).join(' ');
+  let score = 0;
+
+  // Low-latency / direct / least-lag signals
+  if (/\b(?:low[\s-]?latency|ll-?hls|ultra[\s-]?low|zero[\s-]?lag|direct|raw|fast)\b/i.test(meta)) score += 40;
+  if (/#EXT-X-SERVER-CONTROL:[^\r\n]*CAN-SKIP-UNTIL|PART-HOLD-BACK/i.test(text)) score += 35;
+  if (stream?.behaviorHints?.notWebReady) score -= 10;
+
+  // High-delay / relay / transcode / buffer-heavy signals
+  if (/\b(?:delay(?:ed)?|lag(?:gy)?|buffer(?:ing)?|re-?stream|relay|transcode|backup|slow)\b/i.test(meta)) score -= 45;
+  const delayMatch = meta.match(/\b(\d+)\s*(?:s|sec|secs|seconds?)\s*(?:behind|delay|lag)\b/i);
+  if (delayMatch) score -= Math.min(80, Number(delayMatch[1]) * 2);
+
+  // Shorter HLS target duration generally means lower live lag
+  const targetDur = Number(text.match(/^#EXT-X-TARGETDURATION:(\d+(?:\.\d+)?)/m)?.[1]) || 0;
+  if (targetDur > 0 && targetDur <= 4) score += 20;
+  else if (targetDur >= 10) score -= 15;
+
+  return score;
 }
 
 function playlistQuality(text) {
@@ -83,7 +107,7 @@ async function checkPlaylist(url, headers, timeout) {
     text = (text + decoder.decode()).trimStart();
     if (!/^#EXTM3U(?:\r?\n|$)/.test(text)) return explicitPlaylist ? { state: 'dead' } : undefined;
     if (/^#EXT(?:INF:|-X-STREAM-INF:)[^\r\n]*\r?\n(?:#[^\r\n]*\r?\n)*[^#\s]/m.test(text)) {
-      return { state: 'verified', quality: playlistQuality(text) };
+      return { state: 'verified', quality: playlistQuality(text), playlistText: text };
     }
   } catch {
     // Network errors and client-specific access rules are inconclusive.
@@ -119,10 +143,12 @@ function probePlaylist({ key, url, headers }, timeout) {
   return probe;
 }
 
-function compareQuality(a, b) {
+function compareQualityAndLag(a, b) {
   return b.languageRank - a.languageRank
     || b.quality.height - a.quality.height
-    || b.quality.bitrate - a.quality.bitrate;
+    || b.quality.bitrate - a.quality.bitrate
+    || b.lagScore - a.lagScore
+    || b.quality.fps - a.quality.fps;
 }
 
 function firstPerProvider(entries) {
@@ -136,14 +162,18 @@ function firstPerProvider(entries) {
 }
 
 export async function rankStreams(candidates, { preferEnglish = true, quick = false } = {}) {
-  const entries = candidates.map(candidate => ({
-    ...candidate,
-    languageRank: Number(candidate.language === 'english' || candidate.language === 'other')
-      + Number(preferEnglish && Boolean(candidate.language === 'english' || candidate.codes?.includes('en'))),
-    quality: advertisedQuality(candidate.stream),
-    request: playlistRequest(candidate.stream)
-  }));
-  const byQuality = [...entries].sort(compareQuality);
+  const entries = candidates.map(candidate => {
+    const quality = advertisedQuality(candidate.stream);
+    return {
+      ...candidate,
+      languageRank: Number(candidate.language === 'english' || candidate.language === 'other')
+        + Number(preferEnglish && Boolean(candidate.language === 'english' || candidate.codes?.includes('en'))),
+      quality,
+      lagScore: lagScore(candidate.stream),
+      request: playlistRequest(candidate.stream)
+    };
+  });
+  const byQuality = [...entries].sort(compareQualityAndLag);
   const checks = new Map();
   const queue = new Map();
   for (const { request } of firstPerProvider(byQuality.filter(entry => entry.request))) {
@@ -177,23 +207,32 @@ export async function rankStreams(candidates, { preferEnglish = true, quick = fa
   for (const entry of entries) {
     const result = checks.get(entry.request?.key);
     entry.state = result?.state;
+    if (result?.playlistText) {
+      entry.lagScore = lagScore(entry.stream, result.playlistText);
+    }
     const measured = result?.quality;
     if (measured) {
-      entry.quality = { ...entry.quality, adaptive: measured.adaptive, height: measured.height || entry.quality.height,
-        ...(measured.bitrate && { bitrate: measured.bitrate, bitrateType: measured.bitrateType }) };
+      entry.quality = {
+        ...entry.quality,
+        adaptive: measured.adaptive,
+        height: measured.height || entry.quality.height,
+        ...(measured.bitrate && { bitrate: measured.bitrate, bitrateType: measured.bitrateType })
+      };
     }
   }
 
   const ranked = entries.filter(entry => entry.state !== 'dead')
     .sort((a, b) => Number(b.state === 'verified') - Number(a.state === 'verified')
-      || compareQuality(a, b));
+      || compareQualityAndLag(a, b));
+
   return firstPerProvider(ranked)
-    .map(({ stream, provider, language, languageLabel, quality, state }) => {
+    .map(({ stream, provider, language, languageLabel, quality, state, lagScore: lag }) => {
       const { name, title, description, ...playback } = stream;
       const resolutionLabel = quality.height ? `${quality.adaptive ? 'Up to ' : ''}${quality.height}p` : 'Quality unknown';
       const bitrateLabel = quality.bitrate ? `${Number((quality.bitrate / 1e6).toFixed(2))} Mbps ${quality.bitrateType}` : 'Bitrate unknown';
+      const lagLabel = lag >= 25 ? 'Low lag' : lag <= -25 ? 'Higher delay' : 'Standard lag';
       const details = [...new Set([name, title, description].filter(Boolean)), `Addon: ${provider}`].join('\n');
-      const labels = [resolutionLabel, bitrateLabel, languageLabel || (language === 'english' ? 'English' : 'Language unverified')];
+      const labels = [resolutionLabel, bitrateLabel, lagLabel, languageLabel || (language === 'english' ? 'English' : 'Language unverified')];
       if (state === 'verified') labels.push('⚡ Verified');
       return { ...playback, name: labels.join(' · '), description: details };
     });
