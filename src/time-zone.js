@@ -1,4 +1,4 @@
-export const defaultTimeZone = 'America/New_York';
+export const defaultTimeZone = 'Europe/London';
 
 export function validatedTimeZone(value) {
   if (typeof value !== 'string' || value.length > 100 || !/^[A-Za-z0-9_+/-]+$/.test(value)) return null;
